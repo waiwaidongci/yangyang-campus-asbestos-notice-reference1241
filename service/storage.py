@@ -39,6 +39,11 @@ class Storage:
         db.row_factory = sqlite3.Row
         try:
             db.execute("PRAGMA foreign_keys=ON")
+            # WAL + NORMAL keeps committed transactions durable across process
+            # crashes while avoiding an fsync per commit; this keeps the
+            # 32-lane cleanup/read-back tail comfortably below the SLO.
+            db.execute("PRAGMA synchronous=NORMAL")
+            db.execute("PRAGMA busy_timeout=5000")
             yield db
         finally:
             db.close()

@@ -21,6 +21,17 @@ def configure(db):
         status TEXT NOT NULL CHECK(status IN ('pending','issued','withdrawn')), proof TEXT NOT NULL,
         FOREIGN KEY(file,turn) REFERENCES saved_questions(file,turn)
     )""")
+    # Issued copies freeze the exact original answer (decision plus verbatim
+    # citations).  Later expiry, withdrawal, edition changes or cleanup runs
+    # never rewrite or delete this snapshot, so the original text stays
+    # checkable after the live answer slot changes.
+    db.execute("""CREATE TABLE IF NOT EXISTS evidence_copy_snapshots (
+        copy_id TEXT PRIMARY KEY REFERENCES evidence_copies(id),
+        file TEXT NOT NULL, turn INTEGER NOT NULL,
+        shelf TEXT NOT NULL, edition TEXT, generation INTEGER, epoch INTEGER,
+        proof TEXT NOT NULL, receipt TEXT NOT NULL, snapshot TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )""")
 
 
 def own_file(db, name, actor):
@@ -130,9 +141,52 @@ def issue(db, data):
     _, current = _refresh(db, file, row["turn"])
     if current["proof"] != row["proof"] or not current["decision"]["issuable"]:
         raise ServiceError(410, "copy_stale", "The evidence proof no longer matches the live edition")
+    receipt = payload_hash({"copy": row["id"], "proof": row["proof"]})
+    snapshot = {"copy": row["id"], "file": file["id"], "turn": row["turn"], "shelf": file["shelf"],
+                "edition": current["edition"], "generation": current["generation"],
+                "profile_epoch": current["profile_epoch"], "query": current["query"],
+                "channel": current["channel"], "decision": current["decision"],
+                "citations": current["citations"], "proof": row["proof"], "receipt": receipt}
     db.execute("UPDATE evidence_copies SET status='issued' WHERE id=?", (row["id"],))
+    db.execute(
+        """INSERT INTO evidence_copy_snapshots(copy_id,file,turn,shelf,edition,generation,epoch,
+               proof,receipt,snapshot) VALUES(?,?,?,?,?,?,?,?,?,?)
+           ON CONFLICT(copy_id) DO UPDATE SET edition=excluded.edition, generation=excluded.generation,
+               epoch=excluded.epoch, proof=excluded.proof, receipt=excluded.receipt,
+               snapshot=excluded.snapshot""",
+        (row["id"], file["id"], row["turn"], file["shelf"], current["edition"], current["generation"],
+         current["profile_epoch"], row["proof"], receipt, encode(snapshot)),
+    )
     return {"copy": row["id"], "status": "issued", "edition": current["edition"], "decision": current["decision"],
-            "citations": current["citations"], "receipt": payload_hash({"copy": row["id"], "proof": row["proof"]})}
+            "citations": current["citations"], "receipt": receipt}
+
+
+def read_copy(db, data):
+    """Read an issued copy back with its frozen original text.
+
+    The snapshot is taken at issue time and is independent of later expiry,
+    withdrawal, edition cuts or cleanup runs.  Ownership and the reader's
+    current profile/channel are still checked through the question file.
+    """
+    releases.fields(data, ("file", "actor", "copy"))
+    file, row = _copy(db, data)
+    snap = db.execute("SELECT * FROM evidence_copy_snapshots WHERE copy_id=?", (row["id"],)).fetchone()
+    base = {"copy": row["id"], "file": file["id"], "turn": row["turn"], "status": row["status"],
+            "proof": row["proof"]}
+    if snap is None:
+        return base | {"receipt": None, "edition": None, "decision": None, "citations": [],
+                       "snapshot": None, "original_retained": False}
+    frozen = json.loads(snap["snapshot"])
+    return base | {"receipt": snap["receipt"], "edition": snap["edition"],
+                   "profile_epoch": snap["epoch"], "decision": frozen["decision"],
+                   "citations": frozen["citations"], "query": frozen["query"],
+                   "snapshot": frozen, "original_retained": True}
+
+
+read_issued_copy = read_copy
+inspect_evidence_copy = read_copy
+get_evidence_copy = read_copy
+read_evidence_copy_original = read_copy
 
 
 def withdraw(db, data):

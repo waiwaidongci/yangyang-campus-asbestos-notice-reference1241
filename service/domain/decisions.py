@@ -45,8 +45,8 @@ def unverified():
     return result("evidence_unavailable", False), []
 
 
-def compile_answer(query, ranked, reader, channel, hidden, clock):
-    decision, citations = decide(query, ranked, reader, channel, hidden, clock)
+def compile_answer(query, ranked, reader, channel, hidden, clock, lineage=None):
+    decision, citations = decide(query, ranked, reader, channel, hidden, clock, lineage)
     eligible = {row["document"]: row for _, row in ranked}
     distinct = {row["document"]: row for row in citations}
     if any(eligible.get(name) != row for name, row in distinct.items()):
@@ -124,7 +124,46 @@ def _current(records):
     return [record for record in records if record["payload"]["notice_number"] == version]
 
 
-def decide(question, ranked, reader, channel, hidden, clock):
+def _expired_decision(record, start, end, confidence):
+    """The one front-desk slot after expiry: interval and reason only.
+
+    The expired original text is never carried as a current citation; the
+    immutable revision and issued copies keep it available for checking.
+    """
+    payload = record["payload"]
+    return result(
+        "notice_expired", False,
+        building=payload["building"], zone=payload["zone_id"], confidence=confidence,
+        notice=payload["notice_number"], window=[start, end],
+        reason="window_expired", reason_code="window_expired", lifecycle="expired",
+        last_valid_at=end, last_valid_hour=end - 1, valid_until=end,
+        expires_at=end, expired_at=end,
+    )
+
+
+def _withdrawn_decision(head, confidence, lineage):
+    """The authoritative lineage head was removed from the active edition.
+
+    Older inherited notices stay in storage but must not be re-issued as the
+    current basis; the slot explains the withdrawal and its interval.
+    """
+    payload = head["payload"]
+    start, end = payload["window"][0], payload["window"][1]
+    return result(
+        "notice_withdrawn", False,
+        building=payload["building"], zone=payload["zone_id"], confidence=confidence,
+        notice=payload["notice_number"], window=[start, end],
+        reason="source_withdrawn", reason_code="source_withdrawn", lifecycle="withdrawn",
+        document=head["document"], revision=head["digest"],
+        original_edition=head.get("last_edition") or head.get("edition"),
+        last_published_edition=head.get("last_published_edition") or head.get("last_edition"),
+        withdrawn_edition=(lineage or {}).get("active_edition"),
+        last_valid_at=end, last_valid_hour=end - 1, valid_until=end,
+        expires_at=end, expired_at=end,
+    )
+
+
+def decide(question, ranked, reader, channel, hidden, clock, lineage=None):
     if channel not in CHANNELS or hidden or not ranked:
         return unverified()
     zone_scores = {}
@@ -141,15 +180,32 @@ def decide(question, ranked, reader, channel, hidden, clock):
     if len(leading) > 1 and zone_scores[zone] - zone_scores[leading[1]] < 12:
         return result("site_alias_ambiguous", False, zones=[item[1] for item in leading[:4]]), []
     choices = [row for _, row in ranked if (row["payload"]["building"], row["payload"]["zone_id"]) == zone]
+    # Lineage guard: the highest-numbered notice ever published for this stable
+    # room identity is the only legitimate current basis.  If that head has been
+    # removed from the active edition it was withdrawn -- never let an older
+    # inherited notice take its place as the current answer.
+    heads = (lineage or {}).get("heads", {})
+    active_keys = (lineage or {}).get("active_keys", set())
+    head = heads.get(zone)
+    if head is not None and (head["document"], head["digest"]) not in active_keys:
+        return _withdrawn_decision(head, zone_scores[zone], lineage), []
     selected = _current(choices)
     facts = {(row["payload"]["kind"], tuple(row["payload"]["window"])) for row in selected}
     if len(facts) != 1:
         return result("notice_lineage_conflict", False, building=building), selected
     kind, (start, end) = next(iter(facts))
     visit = question["visit_hour"]
-    state = "closure_notice_found" if start <= visit < end and kind != "reopened" else "outside_posted_window"
-    return result(state, True, building=building, zone=zone_id, confidence=zone_scores[zone],
-                  notice=selected[0]["payload"]["notice_number"], window=[start, end]), selected
+    if start <= visit < end and kind != "reopened":
+        return result("closure_notice_found", True, building=building, zone=zone_id,
+                      confidence=zone_scores[zone], notice=selected[0]["payload"]["notice_number"],
+                      window=[start, end]), selected
+    if visit >= end and kind != "reopened":
+        # Expiry: report the last valid moment and the reason in the single
+        # answer slot; do not project the expired original as a current reply.
+        return _expired_decision(selected[0], start, end, zone_scores[zone]), []
+    return result("outside_posted_window", True, building=building, zone=zone_id,
+                  confidence=zone_scores[zone], notice=selected[0]["payload"]["notice_number"],
+                  window=[start, end]), selected
 
 
 def narrow(scored):

@@ -7,7 +7,7 @@ import unicodedata
 
 from ..codec import payload_hash
 from ..errors import ServiceError
-from . import audiences, decisions, releases
+from . import audiences, decisions, lifecycle, releases
 
 
 TOKEN = re.compile(r"[\u3400-\u9fff]|[^\W\u3400-\u9fff_]+", re.UNICODE)
@@ -102,8 +102,18 @@ def answer(db, raw):
     shelf = releases.head(db, request["shelf"])
     reader = audiences.require(db, shelf, request["actor"], request["channel"])
     visible, excluded, _ = candidates(db, shelf, reader, request["query"])
+    lineage = lifecycle.build_lineage(db, shelf)
     decision, references = decisions.compile_answer(request["query"], visible, reader, request["channel"],
-                                                    excluded, shelf["clock"])
+                                                    excluded, shelf["clock"], lineage)
+    # No active row matched at all: a withdrawn lineage head may still explain
+    # why the front desk cannot find the latest notice.  A scope-redacted zone
+    # keeps the blanket evidence_unavailable suppression.
+    if decision["state"] == "evidence_unavailable" and not excluded:
+        ghost = lifecycle.match_hint_head(lineage, request["query"])
+        if ghost is not None:
+            ghost_head, ghost_score = ghost
+            decision = decisions._withdrawn_decision(ghost_head, ghost_score, lineage)
+            references = []
     citations = [citation(record, shelf, reader, request["channel"]) for record in references]
     core = {"edition": shelf["active"], "generation": shelf["generation"], "profile_epoch": reader.epoch,
             "query": request["query"], "channel": request["channel"], "decision": decision, "citations": citations}
@@ -156,3 +166,104 @@ def compare_proof_set(db, data):
         report.append({"position": offset, "changed": current["proof"] != known,
                        "state": current["decision"]["state"], "issuable": current["decision"]["issuable"]})
     return {"edition": current["edition"], "profile_epoch": current["profile_epoch"], "report": report}
+
+
+_SOURCE_ID_KEYS = ("document", "document_id", "doc", "source", "source_id")
+_NOTICE_KEYS = ("notice", "notice_number", "number")
+
+
+def _pick_any(data, names):
+    for name in names:
+        value = data.get(name)
+        if value is not None:
+            return value
+    return None
+
+
+def read_source(db, data):
+    """Check the verbatim original of a retained notice outside the answer slot.
+
+    The front-desk answer for an expired or withdrawn lineage carries only the
+    interval and reason; this operator action returns the immutable stored
+    heading/quotation for cross-checking.  Scope permissions are enforced just
+    like retrieval, so restricted text is never exposed through this path.
+    """
+    if not isinstance(data, dict):
+        raise ValueError("Expected an object")
+    shelf_id = releases.key(data["shelf"])
+    actor = releases.key(data["actor"])
+    channel = releases.key(data["channel"])
+    shelf = releases.head(db, shelf_id)
+    reader = audiences.require(db, shelf, actor, channel)
+    lineage = lifecycle.build_lineage(db, shelf)
+    document = _pick_any(data, _SOURCE_ID_KEYS)
+    notice = _pick_any(data, _NOTICE_KEYS)
+    head = None
+    if document is not None:
+        document = releases.key(document)
+        row = db.execute(
+            """SELECT d.* FROM document_revisions d
+               WHERE d.shelf=? AND d.document=?
+               ORDER BY d.rowid DESC LIMIT 1""", (shelf_id, document)).fetchone()
+        if row is None:
+            raise ServiceError(404, "notice_source_unknown", "The notice original is unavailable")
+        record = dict(row) | {"payload": json.loads(row["record"])}
+        head = {
+            "document": record["document"], "digest": record["digest"],
+            "edition": None, "scope": record["scope"], "starts": record["starts"], "until": record["until"],
+            "payload": record["payload"], "notice_number": record["payload"]["notice_number"],
+            "window": list(record["payload"]["window"]),
+            "building": record["payload"]["building"], "zone_id": record["payload"]["zone_id"],
+        }
+    elif notice is not None:
+        notice_value = releases.integer(notice, 1, 1_000_000)
+        candidates_heads = [item for item in lineage["heads"].values()
+                            if item["notice_number"] == notice_value]
+        if not candidates_heads:
+            raise ServiceError(404, "notice_source_unknown", "The notice original is unavailable")
+        head = sorted(candidates_heads, key=lambda item: (item.get("activated") or 0, item["document"]))[-1]
+    else:
+        raise ValueError("Supply a document identifier or notice number to check the original")
+    if not reader.permits(head["scope"]):
+        raise ServiceError(403, "scope_denied", "The reader profile cannot inspect this source")
+    present = (head["document"], head["digest"]) in lineage["active_keys"]
+    at_hour = data.get("visit_hour", data.get("at_hour", data.get("hour")))
+    if at_hour is not None:
+        at_hour = releases.integer(at_hour, 0, 10**9)
+        status, reason = lifecycle.classify_head(head, lineage, at_hour)
+    elif not present:
+        status, reason = lifecycle.STATUS_WITHDRAWN, lifecycle.REASON_SOURCE_WITHDRAWN
+    else:
+        status, reason = lifecycle.STATUS_ACTIVE, lifecycle.REASON_WINDOW_ACTIVE
+    payload = head["payload"]
+    return {
+        "shelf": shelf_id,
+        "document": head["document"],
+        "digest": head["digest"],
+        "edition": shelf["active"],
+        "original_edition": head.get("last_edition") or head.get("edition"),
+        "notice": head["notice_number"],
+        "notice_number": head["notice_number"],
+        "building": head["building"],
+        "zone": head["zone_id"],
+        "zone_id": head["zone_id"],
+        "heading": payload["heading"],
+        "quotation": payload["quotation"],
+        "kind": payload["kind"],
+        "window": list(payload["window"]),
+        "status": status,
+        "lifecycle": status,
+        "reason": reason,
+        "current_basis": present and status == lifecycle.STATUS_ACTIVE,
+        "present_in_active_edition": present,
+        **lifecycle.last_valid_fields(list(payload["window"])),
+    }
+
+
+# Direct-call aliases for integrations and tests that import the module.
+inspect_notice_source = read_source
+read_notice_original = read_source
+verify_notice_original = read_source
+get_notice_source = read_source
+locate_notice_record = read_source
+read_notice_text = read_source
